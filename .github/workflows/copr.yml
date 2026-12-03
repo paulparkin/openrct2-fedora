@@ -1,0 +1,131 @@
+name: Build OpenRCT2 on COPR
+
+on:
+  # Check for a new upstream release every day
+  schedule:
+    - cron: "17 5 * * *"
+  # Manual run: picks up a new release if there is one, otherwise rebuilds the current spec
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild on COPR even if the spec is already at the latest release"
+        type: boolean
+        default: true
+  # Packaging fixes pushed to the spec get rebuilt straight away
+  push:
+    branches: [main]
+    paths:
+      - openrct2.spec
+
+permissions:
+  contents: write
+
+concurrency:
+  group: copr-build
+  cancel-in-progress: false
+
+env:
+  # Override these with repository variables (Settings → Secrets and variables → Actions → Variables)
+  COPR_PROJECT: ${{ vars.COPR_PROJECT || 'openrct2' }}
+  COPR_ARCHES: ${{ vars.COPR_ARCHES || 'x86_64 aarch64' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:latest
+    timeout-minutes: 300
+    steps:
+      - name: Install tools
+        run: dnf -y install git rpm-build rpmdevtools copr-cli python3
+
+      - uses: actions/checkout@v4
+
+      - name: Configure COPR credentials
+        env:
+          COPR_CONFIG: ${{ secrets.COPR_CONFIG }}
+        run: |
+          if [ -z "$COPR_CONFIG" ]; then
+            echo "::error::Add your ~/.config/copr file as the COPR_CONFIG repository secret (from https://copr.fedorainfracloud.org/api/)"
+            exit 1
+          fi
+          mkdir -p ~/.config
+          printf '%s\n' "$COPR_CONFIG" > ~/.config/copr
+          chmod 600 ~/.config/copr
+          copr-cli whoami
+
+      - name: Check for a new OpenRCT2 release
+        id: update
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PACKAGER: "${{ vars.PACKAGER || 'OpenRCT2 COPR Bot <noreply@github.com>' }}"
+        run: python3 scripts/update-spec.py
+
+      - name: Decide whether to build
+        id: decide
+        run: |
+          if [ "${{ steps.update.outputs.updated }}" = "true" ] \
+             || [ "${{ github.event_name }}" = "push" ] \
+             || [ "${{ github.event_name }}" = "workflow_dispatch" -a "${{ inputs.force }}" = "true" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "Nothing new upstream; skipping build." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Work out Fedora chroots (latest two releases + Rawhide)
+        if: steps.decide.outputs.build == 'true'
+        id: chroots
+        run: |
+          chroots=$(python3 scripts/copr-chroots.py)
+          echo "Chroots: $chroots"
+          echo "list=$chroots" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update the COPR project
+        if: steps.decide.outputs.build == 'true'
+        run: |
+          args=()
+          for c in ${{ steps.chroots.outputs.list }}; do args+=(--chroot "$c"); done
+          # `modify --chroot` replaces the project's chroot list, so Fedora
+          # releases that age out are dropped automatically.
+          if ! copr-cli modify "$COPR_PROJECT" "${args[@]}"; then
+            echo "Project $COPR_PROJECT not found; creating it"
+            copr-cli create "$COPR_PROJECT" "${args[@]}" \
+              --description "OpenRCT2, an open-source re-implementation of RollerCoaster Tycoon 2, built automatically from the latest upstream release." \
+              --instructions "sudo dnf copr enable $(copr-cli whoami)/$COPR_PROJECT && sudo dnf install openrct2" \
+              --appstream on
+          fi
+
+      - name: Build SRPM
+        if: steps.decide.outputs.build == 'true'
+        id: srpm
+        run: |
+          top="$PWD/_rpmbuild"
+          mkdir -p "$top/SOURCES"
+          spectool -g -C "$top/SOURCES" openrct2.spec
+          rpmbuild -bs --define "_topdir $top" --define "_sourcedir $top/SOURCES" openrct2.spec
+          echo "path=$(ls "$top"/SRPMS/*.src.rpm)" >> "$GITHUB_OUTPUT"
+
+      - name: Build on COPR
+        if: steps.decide.outputs.build == 'true'
+        run: |
+          args=()
+          for c in ${{ steps.chroots.outputs.list }}; do args+=(--chroot "$c"); done
+          # Waits for the build and fails this step if any chroot fails
+          copr-cli build "$COPR_PROJECT" "${args[@]}" "${{ steps.srpm.outputs.path }}"
+          owner=$(copr-cli whoami)
+          {
+            echo "### Built OpenRCT2 ${{ steps.update.outputs.version }} on COPR"
+            echo "https://copr.fedorainfracloud.org/coprs/$owner/$COPR_PROJECT/"
+            echo
+            echo "Chroots: \`${{ steps.chroots.outputs.list }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Commit updated spec
+        if: steps.update.outputs.updated == 'true'
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add openrct2.spec
+          git commit -m "Update to OpenRCT2 ${{ steps.update.outputs.version }}"
+          git push
