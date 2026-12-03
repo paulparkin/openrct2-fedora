@@ -34,6 +34,10 @@ jobs:
     runs-on: ubuntu-latest
     container: registry.fedoraproject.org/fedora:latest
     timeout-minutes: 300
+    defaults:
+      run:
+        # Containers default to `sh`; the steps below use bash arrays
+        shell: bash
     steps:
       - name: Install tools
         run: dnf -y install git rpm-build rpmdevtools copr-cli python3
